@@ -57,6 +57,7 @@ RUN_ZONING=false
 CREATE_PORT_CHANNEL=false
 PORT_CHANNEL_ID=""
 RX_BBCREDIT=""
+ENABLE_SMART_ZONING=false
 
 # ========================= LOGGING ====================================
 log() {
@@ -94,6 +95,7 @@ log "DEBUG: ALIAS_FILE=${ALIAS_FILE:- (none)}"
 log "DEBUG: ZONE_FILE=${ZONE_FILE:- (none)}"
 log "DEBUG: CFG_FILE=${CFG_FILE:- (none)}"
 log "DEBUG: CREATE_PORT_CHANNEL=$CREATE_PORT_CHANNEL PORT_CHANNEL_ID=${PORT_CHANNEL_ID:- (none)} RX_BBCREDIT=${RX_BBCREDIT:- (none)}"
+log "DEBUG: ENABLE_SMART_ZONING=$ENABLE_SMART_ZONING"
 }
 
 while [[ $# -gt 0 ]]; do
@@ -121,6 +123,7 @@ shift 2 ;;
 --create-port-channel) CREATE_PORT_CHANNEL=true; shift ;;
 --port-channel-id) PORT_CHANNEL_ID="$2"; shift 2 ;;
 --rx-bbcredit) RX_BBCREDIT="$2"; shift 2 ;;
+--enable-smart-zoning) ENABLE_SMART_ZONING=true; shift ;;
 --log-file) LOG_FILE="$2"; shift 2 ;;
 -h|--help)
 printf '%s\n' \
@@ -146,6 +149,8 @@ printf '%s\n' \
   "                             (requires --port-config-file and --vsan)" \
   "  --port-channel-id <1-256>  port-channel number (default: the VSAN id)" \
   "  --rx-bbcredit <n>          extended rx buffer credits per member port" \
+  "  --enable-smart-zoning      enable smart-zoning on the VSAN and require" \
+  "                             zone members to specify roles (init/target)" \
   "  --log-file <file>"
 exit 0 ;;
 *)
@@ -550,6 +555,7 @@ debug "build_vsan_config_block start"
 block+="vsan database"$'\n'
 block+=" vsan ${VSAN}"$'\n'
 [[ -n "$VSAN_CFG_NAME" ]] && block+=" vsan ${VSAN} name ${VSAN_CFG_NAME}"$'\n'
+[[ "$ENABLE_SMART_ZONING" == true ]] && block+=" vsan ${VSAN} smart-zoning enable"$'\n'
 block+="exit"
 debug "build_vsan_config_block end"
 printf '%s' "$block"
@@ -968,6 +974,7 @@ DEVALIAS_CONFIG+=$'\n''exit'$'\n''device-alias commit'
 run_config_block "$DEVALIAS_CONFIG" "Create ${ALIAS_COUNT} device-aliases and commit"
 
 declare -A CREATED_ZONES
+declare -A ZONE_MEMBER_ROLES
 ZONE_NAME=""
 ZONE_MEMBERS_RAW=""
 ZONE_COUNT=0
@@ -985,19 +992,56 @@ is_valid_name "$z_name" || { log "VALIDATION ERROR: Invalid zone '${z_name}'"; V
 
 local IFS=';'
 local members_array=()
-local member
+local member member_alias member_role
 for member in $normalized; do
 member=$(trim "$member")
 [[ -z "$member" ]] && continue
-[[ -z "${CREATED_ALIASES[$member]+_}" ]] && { log "VALIDATION ERROR: Zone '${z_name}' references undefined alias '${member}'"; VALIDATION_ERRORS=$((VALIDATION_ERRORS+1)); return; }
-members_array+=("$member")
+
+# Parse member with optional role (e.g., "alias:init" or "alias:target")
+if [[ "$member" =~ ^([^:]+):(.+)$ ]]; then
+member_alias="${BASH_REMATCH[1]}"
+member_role=$(lower "${BASH_REMATCH[2]}")
+else
+member_alias="$member"
+member_role=""
+fi
+
+member_alias=$(trim "$member_alias")
+[[ -z "${CREATED_ALIASES[$member_alias]+_}" ]] && { log "VALIDATION ERROR: Zone '${z_name}' references undefined alias '${member_alias}'"; VALIDATION_ERRORS=$((VALIDATION_ERRORS+1)); return; }
+
+# Validate role if smart-zoning is enabled
+if [[ "$ENABLE_SMART_ZONING" == true ]]; then
+if [[ -z "$member_role" ]]; then
+log "VALIDATION ERROR: Zone '${z_name}' member '${member_alias}' missing role (init/target required with --enable-smart-zoning)"
+VALIDATION_ERRORS=$((VALIDATION_ERRORS+1))
+return
+fi
+# Convert "initiator" to "init" for NX-OS compatibility
+if [[ "$member_role" == "initiator" ]]; then
+member_role="init"
+fi
+if [[ "$member_role" != "init" && "$member_role" != "target" && "$member_role" != "principal" && "$member_role" != "peer" ]]; then
+log "VALIDATION ERROR: Zone '${z_name}' member '${member_alias}' has invalid role '${member_role}' (must be init/target or principal/peer)"
+VALIDATION_ERRORS=$((VALIDATION_ERRORS+1))
+return
+fi
+fi
+
+# Store the role for command generation
+ZONE_MEMBER_ROLES["${z_name}:${member_alias}"]="$member_role"
+members_array+=("$member_alias")
 done
 
 [[ ${#members_array[@]} -eq 0 ]] && { log "VALIDATION ERROR: Zone '${z_name}' has no members"; VALIDATION_ERRORS=$((VALIDATION_ERRORS+1)); return; }
 
 ZONE_CONFIG+="zone name ${z_name} vsan ${VSAN}"$'\n'
 for m in "${members_array[@]}"; do
+local role="${ZONE_MEMBER_ROLES[${z_name}:${m}]:-}"
+if [[ -n "$role" ]]; then
+ZONE_CONFIG+=" member device-alias ${m} ${role}"$'\n'
+else
 ZONE_CONFIG+=" member device-alias ${m}"$'\n'
+fi
 done
 ZONE_CONFIG+="exit"$'\n'
 CREATED_ZONES["${z_name}"]=1
