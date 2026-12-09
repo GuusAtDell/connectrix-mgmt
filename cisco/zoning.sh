@@ -24,6 +24,10 @@
 #   carry --vsan into one trunking port-channel (ISL) instead of applying the
 #   normal per-port config; --rx-bbcredit sets extended rx buffer credits on
 #   the members and --port-channel-id overrides the default id (= VSAN)
+# - --enable-smart-zoning enables smart-zoning on the VSAN and requires zone
+#   members to specify roles (init/target). Zones with only target members are
+#   automatically exempt. Use '# smart-zoning: exempt' comment before a zone
+#   definition to manually exempt it from smart-zoning validation
 ##############################################################################
 
 set -euo pipefail
@@ -150,7 +154,10 @@ printf '%s\n' \
   "  --port-channel-id <1-256>  port-channel number (default: the VSAN id)" \
   "  --rx-bbcredit <n>          extended rx buffer credits per member port" \
   "  --enable-smart-zoning      enable smart-zoning on the VSAN and require" \
-  "                             zone members to specify roles (init/target)" \
+  "                             zone members to specify roles (init/target)." \
+  "                             Zones with only target members are auto-exempt." \
+  "                             Use '# smart-zoning: exempt' comment before a" \
+  "                             zone definition to manually exempt it." \
   "  --log-file <file>"
 exit 0 ;;
 *)
@@ -975,8 +982,10 @@ run_config_block "$DEVALIAS_CONFIG" "Create ${ALIAS_COUNT} device-aliases and co
 
 declare -A CREATED_ZONES
 declare -A ZONE_MEMBER_ROLES
+declare -A ZONE_SMART_ZONING_EXEMPT
 ZONE_NAME=""
 ZONE_MEMBERS_RAW=""
+ZONE_SMART_ZONING_EXEMPT_FLAG=false
 ZONE_COUNT=0
 VALIDATION_ERRORS=0
 ZONE_CONFIG=""
@@ -984,6 +993,7 @@ ZONE_CONFIG=""
 process_zone() {
 local z_name="$1"
 local z_members_raw="$2"
+local z_exempt_flag="$3"
 local normalized
 normalized=$(normalize_member_list "$z_members_raw")
 
@@ -993,6 +1003,7 @@ is_valid_name "$z_name" || { log "VALIDATION ERROR: Invalid zone '${z_name}'"; V
 local IFS=';'
 local members_array=()
 local member member_alias member_role
+local all_targets=true
 for member in $normalized; do
 member=$(trim "$member")
 [[ -z "$member" ]] && continue
@@ -1009,8 +1020,8 @@ fi
 member_alias=$(trim "$member_alias")
 [[ -z "${CREATED_ALIASES[$member_alias]+_}" ]] && { log "VALIDATION ERROR: Zone '${z_name}' references undefined alias '${member_alias}'"; VALIDATION_ERRORS=$((VALIDATION_ERRORS+1)); return; }
 
-# Validate role if smart-zoning is enabled
-if [[ "$ENABLE_SMART_ZONING" == true ]]; then
+# Validate role if smart-zoning is enabled and zone is not exempt
+if [[ "$ENABLE_SMART_ZONING" == true && "$z_exempt_flag" == false ]]; then
 if [[ -z "$member_role" ]]; then
 log "VALIDATION ERROR: Zone '${z_name}' member '${member_alias}' missing role (init/target required with --enable-smart-zoning)"
 VALIDATION_ERRORS=$((VALIDATION_ERRORS+1))
@@ -1025,6 +1036,15 @@ log "VALIDATION ERROR: Zone '${z_name}' member '${member_alias}' has invalid rol
 VALIDATION_ERRORS=$((VALIDATION_ERRORS+1))
 return
 fi
+# Track if all members are targets for automatic exemption
+if [[ "$member_role" != "target" ]]; then
+all_targets=false
+fi
+else
+# If smart-zoning is not enabled or zone is exempt, still check for targets for auto-exemption
+if [[ -n "$member_role" && "$member_role" != "target" ]]; then
+all_targets=false
+fi
 fi
 
 # Store the role for command generation
@@ -1033,6 +1053,17 @@ members_array+=("$member_alias")
 done
 
 [[ ${#members_array[@]} -eq 0 ]] && { log "VALIDATION ERROR: Zone '${z_name}' has no members"; VALIDATION_ERRORS=$((VALIDATION_ERRORS+1)); return; }
+
+# Automatic exemption: if all members are targets, exempt from smart-zoning
+if [[ "$all_targets" == true && ${#members_array[@]} -gt 0 ]]; then
+z_exempt_flag=true
+if [[ "$ENABLE_SMART_ZONING" == true ]]; then
+log "INFO: Zone '${z_name}' contains only target members, automatically exempting from smart-zoning validation"
+fi
+fi
+
+# Store exemption status
+ZONE_SMART_ZONING_EXEMPT["${z_name}"]="$z_exempt_flag"
 
 ZONE_CONFIG+="zone name ${z_name} vsan ${VSAN}"$'\n'
 for m in "${members_array[@]}"; do
@@ -1050,20 +1081,30 @@ ZONE_COUNT=$((ZONE_COUNT + 1))
 
 while IFS= read -r line || [[ -n "$line" ]]; do
 line=$(trim "$line")
-is_comment_or_blank "$line" && continue
 [[ "$line" =~ ^VSAN:[[:space:]]*[0-9]+$ ]] && continue
+
+# Check for smart-zoning exemption directive in comments
+if [[ "$line" =~ ^[[:space:]]*# ]]; then
+if [[ "$line" =~ smart-zoning:[[:space:]]*exempt ]]; then
+ZONE_SMART_ZONING_EXEMPT_FLAG=true
+fi
+continue
+fi
+
+[[ -z "$line" ]] && continue
 
 if [[ "$line" =~ ^zone:[[:space:]]*(.+)$ ]]; then
 # Capture before process_zone runs further =~ tests that reset BASH_REMATCH
 new_zone_name=$(trim "${BASH_REMATCH[1]}")
-[[ -n "$ZONE_NAME" ]] && process_zone "$ZONE_NAME" "$ZONE_MEMBERS_RAW"
+[[ -n "$ZONE_NAME" ]] && process_zone "$ZONE_NAME" "$ZONE_MEMBERS_RAW" "$ZONE_SMART_ZONING_EXEMPT_FLAG"
 ZONE_NAME="$new_zone_name"
 ZONE_MEMBERS_RAW=""
+ZONE_SMART_ZONING_EXEMPT_FLAG=false
 else
 ZONE_MEMBERS_RAW+=" ${line}"
 fi
 done < "$ZONE_FILE"
-[[ -n "$ZONE_NAME" ]] && process_zone "$ZONE_NAME" "$ZONE_MEMBERS_RAW"
+[[ -n "$ZONE_NAME" ]] && process_zone "$ZONE_NAME" "$ZONE_MEMBERS_RAW" "$ZONE_SMART_ZONING_EXEMPT_FLAG"
 
 [[ $VALIDATION_ERRORS -gt 0 ]] && { log "ABORTING: ${VALIDATION_ERRORS} zone validation error(s) found"; exit 1; }
 run_config_block "$ZONE_CONFIG" "Create ${ZONE_COUNT} zones in VSAN ${VSAN}"
