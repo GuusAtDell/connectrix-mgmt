@@ -1087,6 +1087,9 @@ line=$(trim "$line")
 if [[ "$line" =~ ^[[:space:]]*# ]]; then
 if [[ "$line" =~ smart-zoning:[[:space:]]*exempt ]]; then
 ZONE_SMART_ZONING_EXEMPT_FLAG=true
+else
+# Reset exemption flag for comments that don't have the exemption directive
+ZONE_SMART_ZONING_EXEMPT_FLAG=false
 fi
 continue
 fi
@@ -1099,9 +1102,11 @@ new_zone_name=$(trim "${BASH_REMATCH[1]}")
 [[ -n "$ZONE_NAME" ]] && process_zone "$ZONE_NAME" "$ZONE_MEMBERS_RAW" "$ZONE_SMART_ZONING_EXEMPT_FLAG"
 ZONE_NAME="$new_zone_name"
 ZONE_MEMBERS_RAW=""
-ZONE_SMART_ZONING_EXEMPT_FLAG=false
+# Don't reset exemption flag here - it should persist for the current zone being defined
+# The flag will be reset when a new comment is encountered without the exemption directive
 else
-ZONE_MEMBERS_RAW+=" ${line}"
+# Only collect members if we're in a zone
+[[ -n "$ZONE_NAME" ]] && ZONE_MEMBERS_RAW+=" ${line}"
 fi
 done < "$ZONE_FILE"
 [[ -n "$ZONE_NAME" ]] && process_zone "$ZONE_NAME" "$ZONE_MEMBERS_RAW" "$ZONE_SMART_ZONING_EXEMPT_FLAG"
